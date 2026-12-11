@@ -17,6 +17,9 @@ const visitRoutes = require('./routes/visitRoutes');
 
 const app = express();
 
+// Trust first proxy (required on Render for accurate client IP in rate limiting)
+app.set('trust proxy', 1);
+
 // Security headers (allow cross-origin loading for /uploads images)
 app.use(
   helmet({
@@ -24,11 +27,33 @@ app.use(
   })
 );
 
-// Restrict CORS to the configured frontend origin
-const allowedOrigin = process.env.FRONTEND_URL || 'http://localhost:5173';
+// Parse comma-separated FRONTEND_URL origins safely (fallback to localhost in dev)
+const rawOrigins = process.env.FRONTEND_URL || 'http://localhost:5173';
+const allowedOrigins = rawOrigins
+  .split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter((o) => {
+    if (!o) return false;
+    try {
+      const parsed = new URL(o);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      console.warn(`Ignoring invalid FRONTEND_URL origin: "${o}"`);
+      return false;
+    }
+  });
+
+// Restrict CORS to explicitly configured origins
 app.use(
   cors({
-    origin: allowedOrigin,
+    origin: (origin, callback) => {
+      // Allow non-browser / same-origin requests with no Origin header (e.g. health checks)
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
