@@ -7,7 +7,7 @@ const Favorite = require('../models/Favorite');
 const Notification = require('../models/Notification');
 const Visit = require('../models/Visit');
 const { authMiddleware, authorizeRoles } = require('../middleware/authMiddleware');
-const { deleteUploadedFile } = require('../middleware/uploadMiddleware');
+const { deleteAnimalImage } = require('../middleware/uploadMiddleware');
 
 const router = express.Router();
 
@@ -133,7 +133,7 @@ router.delete('/users/:id', async (req, res, next) => {
 
       for (const animal of shelterAnimals) {
         if (animal.image) {
-          deleteUploadedFile(animal.image);
+          await deleteAnimalImage(animal.image, animal.imagePublicId);
         }
       }
 
@@ -187,7 +187,7 @@ router.delete('/animals/:id', async (req, res, next) => {
     }
 
     if (animal.image) {
-      deleteUploadedFile(animal.image);
+      await deleteAnimalImage(animal.image, animal.imagePublicId);
     }
 
     await Application.deleteMany({ animal: animal._id });

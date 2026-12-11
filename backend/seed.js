@@ -9,6 +9,7 @@ const Application = require('./models/Application');
 const Favorite = require('./models/Favorite');
 const Notification = require('./models/Notification');
 const Visit = require('./models/Visit');
+const { isCloudinaryConfigured, uploadImageBuffer, deleteCloudinaryImage } = require('./utils/cloudinary');
 
 const DEMO_SHELTER_1_EMAIL = 'paws@foreverhome.com';
 const DEMO_SHELTER_2_EMAIL = 'sunnytail@foreverhome.com';
@@ -23,14 +24,29 @@ const seedImagesDir = path.join(__dirname, 'seed-images');
 const uploadsDir = path.join(__dirname, 'uploads');
 
 /**
- * Copies a seed image into backend/uploads with a unique filename
- * and returns the "/uploads/<filename>" path (or "" if source missing).
+ * Stores a bundled sample image in Cloudinary when configured.
+ * In local development without Cloudinary, retains the existing local uploads fallback.
  */
-function copySeedImage(sourceFilename) {
+async function getSeedImage(sourceFilename) {
   const srcPath = path.join(seedImagesDir, sourceFilename);
   if (!fs.existsSync(srcPath)) {
     console.warn(`Warning: seed image not found: ${srcPath}`);
-    return '';
+    return { image: '', imagePublicId: '' };
+  }
+
+  if (isCloudinaryConfigured()) {
+    const base = path.basename(sourceFilename, path.extname(sourceFilename));
+    const uploaded = await uploadImageBuffer(fs.readFileSync(srcPath), {
+      filename: sourceFilename,
+      mimeType: 'image/jpeg',
+      folder: 'forever-home/seed',
+      publicId: base,
+    });
+
+    return {
+      image: uploaded.secureUrl,
+      imagePublicId: uploaded.publicId,
+    };
   }
 
   if (!fs.existsSync(uploadsDir)) {
@@ -42,14 +58,73 @@ function copySeedImage(sourceFilename) {
   const destFilename = `seed-${base}-${Date.now()}-${Math.round(Math.random() * 1e6)}${ext}`;
   const destPath = path.join(uploadsDir, destFilename);
   fs.copyFileSync(srcPath, destPath);
-  return `/uploads/${destFilename}`;
+  return { image: `/uploads/${destFilename}`, imagePublicId: '' };
+}
+
+/**
+ * Removes a stored image during an intentional demo-data reset.
+ */
+async function removeStoredAnimalImage(animal) {
+  if (animal.imagePublicId) {
+    if (!isCloudinaryConfigured()) {
+      console.warn(`Could not remove Cloudinary asset ${animal.imagePublicId}: credentials are not configured.`);
+      return;
+    }
+    try {
+      await deleteCloudinaryImage(animal.imagePublicId);
+    } catch (error) {
+      console.error(`Failed to delete Cloudinary image ${animal.imagePublicId}:`, error.message);
+    }
+    return;
+  }
+
+  removeUploadedFile(animal.image);
+}
+
+/**
+ * If demo animals already exist with old local /uploads paths, replace those
+ * paths with permanent Cloudinary URLs from the bundled seed-images folder.
+ * Existing Cloudinary URLs and externally hosted URLs are left unchanged.
+ */
+async function ensureDemoAnimalImages(shelterIds) {
+  if (!isCloudinaryConfigured()) return 0;
+
+  const seedImageByName = {
+    Bruno: 'bruno.jpg',
+    Simba: 'simba.jpg',
+    Tara: 'tara.jpg',
+    Mishti: 'mishti.jpg',
+    Coco: 'coco.jpg',
+    Rocky: 'rocky.jpg',
+  };
+  const animals = await Animal.find({
+    shelter: { $in: shelterIds },
+    name: { $in: Object.keys(seedImageByName) },
+  });
+
+  let updated = 0;
+  for (const animal of animals) {
+    const hasLocalImage = typeof animal.image === 'string' && animal.image.startsWith('/uploads/');
+    if (animal.image && !hasLocalImage) continue;
+
+    const imageRecord = await getSeedImage(seedImageByName[animal.name]);
+    if (!imageRecord.image) continue;
+
+    animal.image = imageRecord.image;
+    animal.imagePublicId = imageRecord.imagePublicId;
+    await animal.save();
+    updated += 1;
+    console.log(`Updated ${animal.name}'s image to permanent Cloudinary storage.`);
+  }
+
+  return updated;
 }
 
 /**
  * Safely deletes an uploaded image file from backend/uploads if it exists.
  */
 function removeUploadedFile(imagePath) {
-  if (!imagePath) return;
+  if (!imagePath || typeof imagePath !== 'string' || !imagePath.startsWith('/uploads/')) return;
   const filename = path.basename(imagePath);
   const fullPath = path.join(uploadsDir, filename);
   if (fs.existsSync(fullPath)) {
@@ -66,7 +141,7 @@ async function resetDemoRecords() {
   if (fs.existsSync(uploadsDir)) {
     for (const file of fs.readdirSync(uploadsDir)) {
       if (file.startsWith('seed-')) {
-        removeUploadedFile(file);
+        removeUploadedFile(`/uploads/${file}`);
       }
     }
   }
@@ -83,7 +158,7 @@ async function resetDemoRecords() {
   const demoAnimalIds = demoAnimals.map((a) => a._id);
 
   for (const animal of demoAnimals) {
-    removeUploadedFile(animal.image);
+    await removeStoredAnimalImage(animal);
   }
 
   await Application.deleteMany({
@@ -110,7 +185,7 @@ async function resetDemoRecords() {
  * Seeds the database with:
  * 1. The Admin account (from .env, never overwritten or deleted on reset)
  * 2. Two Indian sample shelters & one Indian sample applicant
- * 3. Six sample animals with matching photos copied into backend/uploads
+ * 3. Six sample animals with matching photos stored in Cloudinary when configured
  */
 const seedDatabase = async () => {
   const isReset = process.argv.includes('--reset');
@@ -201,6 +276,15 @@ const seedDatabase = async () => {
     });
 
     if (demoAnimalsCount === 0) {
+      const seedImages = {
+        bruno: await getSeedImage('bruno.jpg'),
+        simba: await getSeedImage('simba.jpg'),
+        tara: await getSeedImage('tara.jpg'),
+        mishti: await getSeedImage('mishti.jpg'),
+        coco: await getSeedImage('coco.jpg'),
+        rocky: await getSeedImage('rocky.jpg'),
+      };
+
       const sampleAnimals = [
         {
           name: 'Bruno',
@@ -211,7 +295,8 @@ const seedDatabase = async () => {
           description:
             'Bruno is a bright, affectionate Indie boy who is fully vaccinated and great on leash. He adapts effortlessly to apartment life and loves breezy evening walks after monsoon showers.',
           location: 'Bengaluru, Karnataka',
-          image: copySeedImage('bruno.jpg'),
+          image: seedImages.bruno.image,
+          imagePublicId: seedImages.bruno.imagePublicId,
           shelter: shelter1._id,
           status: 'Available',
           health: {
@@ -237,7 +322,8 @@ const seedDatabase = async () => {
           description:
             'Simba is a playful ginger tabby who loves watching birds from sunny balcony grills. Litter-trained, dewormed, and happiest curling up near you during afternoon chai.',
           location: 'Hyderabad, Telangana',
-          image: copySeedImage('simba.jpg'),
+          image: seedImages.simba.image,
+          imagePublicId: seedImages.simba.imagePublicId,
           shelter: shelter2._id,
           status: 'Available',
           health: {
@@ -263,7 +349,8 @@ const seedDatabase = async () => {
           description:
             'Tara is a gentle, people-loving Labrador who gets along wonderfully with children and senior family members. Fully vaccinated, house-trained, and always ready for a game of fetch.',
           location: 'Mysuru, Karnataka',
-          image: copySeedImage('tara.jpg'),
+          image: seedImages.tara.image,
+          imagePublicId: seedImages.tara.imagePublicId,
           shelter: shelter1._id,
           status: 'Available',
           health: {
@@ -289,7 +376,8 @@ const seedDatabase = async () => {
           description:
             'Mishti is a calm, indoor-only Persian cat with a soft cream coat who enjoys quiet afternoons and gentle brushing. Ideal for peaceful apartments in the city.',
           location: 'Chennai, Tamil Nadu',
-          image: copySeedImage('mishti.jpg'),
+          image: seedImages.mishti.image,
+          imagePublicId: seedImages.mishti.imagePublicId,
           shelter: shelter2._id,
           status: 'Available',
           health: {
@@ -315,7 +403,8 @@ const seedDatabase = async () => {
           description:
             'Coco is a sweet, litter-trained Holland Lop bunny who adores fresh coriander, leafy greens, and quiet playpen time. Great for gentle, attentive first-time rabbit parents.',
           location: 'Pune, Maharashtra',
-          image: copySeedImage('coco.jpg'),
+          image: seedImages.coco.image,
+          imagePublicId: seedImages.coco.imagePublicId,
           shelter: shelter1._id,
           status: 'Available',
           health: {
@@ -341,7 +430,8 @@ const seedDatabase = async () => {
           description:
             'Rocky is a cheerful, curious Beagle who is vaccinated, microchipped, and loves morning park rounds. He is apartment-friendly and responds eagerly to treat-based training.',
           location: 'Hyderabad, Telangana',
-          image: copySeedImage('rocky.jpg'),
+          image: seedImages.rocky.image,
+          imagePublicId: seedImages.rocky.imagePublicId,
           shelter: shelter2._id,
           status: 'Available',
           health: {
@@ -363,7 +453,11 @@ const seedDatabase = async () => {
       await Animal.insertMany(sampleAnimals);
       console.log(`Seeded ${sampleAnimals.length} sample Indian animals with photos.`);
     } else {
-      console.log(`Skipped animal seeding (${demoAnimalsCount} demo animals already exist).`);
+      const updatedImages = await ensureDemoAnimalImages([shelter1._id, shelter2._id]);
+      console.log(`Skipped animal creation (${demoAnimalsCount} demo animals already exist).`);
+      if (updatedImages > 0) {
+        console.log(`Migrated ${updatedImages} existing demo animal image(s) to Cloudinary.`);
+      }
     }
 
     console.log('Database seeding complete!');

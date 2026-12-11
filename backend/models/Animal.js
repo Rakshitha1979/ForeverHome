@@ -41,6 +41,10 @@ const animalSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    imagePublicId: {
+      type: String,
+      default: '',
+    },
     shelter: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

@@ -5,7 +5,12 @@ const Application = require('../models/Application');
 const Favorite = require('../models/Favorite');
 const Visit = require('../models/Visit');
 const { authMiddleware, authorizeRoles } = require('../middleware/authMiddleware');
-const { uploadAnimalImage, deleteUploadedFile } = require('../middleware/uploadMiddleware');
+const {
+  uploadAnimalImage,
+  discardIncomingImage,
+  storeAnimalImage,
+  deleteAnimalImage,
+} = require('../middleware/uploadMiddleware');
 const { createNotification } = require('../utils/notify');
 
 const router = express.Router();
@@ -308,6 +313,7 @@ router.get('/:id', async (req, res, next) => {
 /**
  * POST /api/animals
  * Shelter-only route: creates a new animal listing with optional image upload.
+ * Images are stored in Cloudinary when configured, otherwise in local uploads/.
  */
 router.post(
   '/',
@@ -315,25 +321,29 @@ router.post(
   authorizeRoles('shelter'),
   uploadAnimalImage,
   async (req, res, next) => {
+    let storedImage = null;
+
     try {
       const { name, species, breed, age, gender, description, location } = req.body;
 
       if (!name || !species || age === undefined || age === '' || !gender || !description || !location) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: 'Please fill in all required animal fields.' });
       }
 
       const parsedAge = Number(age);
       if (Number.isNaN(parsedAge) || parsedAge < 0) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: 'Age must be a valid non-negative number.' });
       }
 
       const extra = parseHealthAndMatching(req.body);
       if (extra.error) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: extra.error });
       }
+
+      storedImage = req.file ? await storeAnimalImage(req.file) : null;
 
       const animal = await Animal.create({
         name: name.trim(),
@@ -343,7 +353,8 @@ router.post(
         gender,
         description: description.trim(),
         location: location.trim(),
-        image: req.file ? `/uploads/${req.file.filename}` : '',
+        image: storedImage?.image || '',
+        imagePublicId: storedImage?.imagePublicId || '',
         shelter: req.user.id,
         health: extra.health,
         matching: extra.matching,
@@ -354,7 +365,11 @@ router.post(
         animal,
       });
     } catch (error) {
-      if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+      if (storedImage) {
+        await deleteAnimalImage(storedImage.image, storedImage.imagePublicId);
+      } else {
+        discardIncomingImage(req.file);
+      }
       next(error);
     }
   }
@@ -363,7 +378,7 @@ router.post(
 /**
  * PUT /api/animals/:id
  * Shelter-only route: updates an animal owned by the shelter.
- * Replaces old photo file if a new one is uploaded.
+ * A replacement photo is saved before the old image is removed.
  */
 router.put(
   '/:id',
@@ -371,48 +386,53 @@ router.put(
   authorizeRoles('shelter'),
   uploadAnimalImage,
   async (req, res, next) => {
+    let newStoredImage = null;
+
     try {
       if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(404).json({ message: 'Animal not found.' });
       }
 
       const animal = await Animal.findById(req.params.id);
       if (!animal) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(404).json({ message: 'Animal not found.' });
       }
 
       if (animal.shelter.toString() !== req.user.id) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(403).json({ message: 'You can only edit your own animal listings.' });
       }
 
       const { name, species, breed, age, gender, description, location } = req.body;
 
       if (!name || !species || age === undefined || age === '' || !gender || !description || !location) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: 'Please fill in all required animal fields.' });
       }
 
       const parsedAge = Number(age);
       if (Number.isNaN(parsedAge) || parsedAge < 0) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: 'Age must be a valid non-negative number.' });
       }
 
       const extra = parseHealthAndMatching(req.body, animal);
       if (extra.error) {
-        if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+        discardIncomingImage(req.file);
         return res.status(400).json({ message: extra.error });
       }
 
-      // If a new image is uploaded, delete the previous image from disk
+      const oldImage = {
+        image: animal.image,
+        imagePublicId: animal.imagePublicId,
+      };
+
       if (req.file) {
-        if (animal.image) {
-          deleteUploadedFile(animal.image);
-        }
-        animal.image = `/uploads/${req.file.filename}`;
+        newStoredImage = await storeAnimalImage(req.file);
+        animal.image = newStoredImage.image;
+        animal.imagePublicId = newStoredImage.imagePublicId || '';
       }
 
       animal.name = name.trim();
@@ -427,12 +447,20 @@ router.put(
 
       await animal.save();
 
+      if (newStoredImage && oldImage.image) {
+        await deleteAnimalImage(oldImage.image, oldImage.imagePublicId);
+      }
+
       res.json({
         message: 'Animal listing updated successfully.',
         animal,
       });
     } catch (error) {
-      if (req.file) deleteUploadedFile(`/uploads/${req.file.filename}`);
+      if (newStoredImage) {
+        await deleteAnimalImage(newStoredImage.image, newStoredImage.imagePublicId);
+      } else {
+        discardIncomingImage(req.file);
+      }
       next(error);
     }
   }
@@ -441,7 +469,7 @@ router.put(
 /**
  * DELETE /api/animals/:id
  * Shelter-only route: deletes an animal if owned by the shelter and status is Available.
- * Removes the uploaded photo and related pending applications.
+ * Removes the stored photo and related pending applications.
  */
 router.delete('/:id', authMiddleware, authorizeRoles('shelter'), async (req, res, next) => {
   try {
@@ -483,14 +511,11 @@ router.delete('/:id', authMiddleware, authorizeRoles('shelter'), async (req, res
       );
     }
 
-    // Delete photo file and ALL related applications, favorites, and visits
-    if (animal.image) {
-      deleteUploadedFile(animal.image);
-    }
     await Application.deleteMany({ animal: animal._id });
     await Favorite.deleteMany({ animal: animal._id });
     await Visit.deleteMany({ animal: animal._id });
     await animal.deleteOne();
+    await deleteAnimalImage(animal.image, animal.imagePublicId);
 
     res.json({ message: 'Animal listing and related applications deleted.' });
   } catch (error) {
